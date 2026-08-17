@@ -1,0 +1,80 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (build/sanity check)
+        run: |
+          cd app
+          pip install -r requirements.txt
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+
+  # NOTE ON DEPLOYMENT:
+  # A GitHub-hosted runner CANNOT reach a local Kind/Minikube cluster running on your
+  # laptop — there is no network path from GitHub's cloud runners to your machine.
+  # This job is provided for a REMOTE cluster (e.g. a cloud-managed Kubernetes cluster
+  # with a reachable API server + kubeconfig stored in GitHub Secrets).
+  #
+  # For a local-cluster demo, deployment is done manually via `kubectl apply` and
+  # `kubectl set image` after the image is built (see README). That is the realistic,
+  # honest setup for a 90-minute local challenge.
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: ${{ false }}  # enable this only if you have a real remote cluster + KUBE_CONFIG secret
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Configure kubeconfig
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG }}" | base64 -d > $HOME/.kube/config
+
+      - name: Deploy to Kubernetes
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/configmap.yaml
+          kubectl apply -f k8s/secret.yaml
+          kubectl apply -f k8s/postgres.yaml
+          kubectl set image deployment/backend backend=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} -n nimbus
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/backend -n nimbus
